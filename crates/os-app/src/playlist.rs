@@ -1,5 +1,6 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
+// Copyright (C) 2026 n0wsh
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -4794,8 +4795,8 @@ pub fn consolidate(app: &mut App) -> String {
     if let Err(e) = std::fs::create_dir_all(&dir) {
         return format!("Consolidate: {e}");
     }
-    let n = std::fs::read_dir(&dir).map(|d| d.count()).unwrap_or(0) + 1;
-    let job = render_job(s, &dir, &format!("Consolidated {n}"), b - a);
+    let mut job = render_job(s, &dir, "Consolidated", b - a);
+    job.numbered_mix = true;
     let track = free_track(s, track_after_used(s), a, b);
     app.playlist_render = Some(Render::Consolidate { a, b, used: use_idx, track });
     app.start_export_of(job, p, true);

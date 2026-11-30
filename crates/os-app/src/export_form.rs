@@ -489,6 +489,7 @@ impl App {
             options: o,
             folder: f.folder.clone(),
             name: f.name.text.trim().to_string(),
+            numbered_mix: false,
             span: f.span().map(|(a, b)| (u64::from(a), u64::from(b))),
             markers,
             loop_frames,
