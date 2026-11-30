@@ -1,4 +1,5 @@
 // Copyright (C) 2026 ItsAlphaNeon
+// Copyright (C) 2026 n0wsh
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -236,6 +237,8 @@ pub struct Job {
     /// The files' folder and name (without extension).
     pub folder: PathBuf,
     pub name: String,
+    /// Give the mix a fresh numbered filename when writing it (playlist Consolidate).
+    pub numbered_mix: bool,
     /// Render only ticks from..to (Range Selection).
     pub span: Option<(u64, u64)>,
     pub markers: Vec<Marker>,
@@ -259,6 +262,7 @@ impl Job {
             options,
             folder: path.parent().map(Path::to_path_buf).unwrap_or_default(),
             name: path.file_stem().map_or_else(|| "Untitled".into(), |n| n.to_string_lossy().into_owned()),
+            numbered_mix: false,
             span: None,
             markers: Vec::new(),
             loop_frames: None,
@@ -306,8 +310,13 @@ pub fn write(job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u
     };
     for f in o.ticked() {
         let path = job.file(f);
-        encode(o, f, &path, &mix, out_rate, &meta)?;
-        written.push(path);
+        let bytes = encode(o, f, &path, &mix, out_rate, &meta)?;
+        if job.numbered_mix {
+            written.push(write_numbered(&job.folder, &job.name, EXTENSIONS[f], &bytes)?);
+        } else {
+            write_file(&path, &bytes)?;
+            written.push(path);
+        }
     }
     if o.split {
         let dir = job.stems_folder();
@@ -325,7 +334,8 @@ pub fn write(job: &Job, rate: u32, mix: Vec<f32>, tracks: Vec<Vec<f32>>, song: u
             // As FL, only WAV and FLAC (spec §3 "Split mixer tracks").
             for f in o.ticked().filter(|&f| f == WAV || f == FLAC) {
                 let path = dir.join(format!("{t:02} {name}.{}", EXTENSIONS[f]));
-                encode(o, f, &path, &audio, out_rate, &Meta::default())?;
+                let bytes = encode(o, f, &path, &audio, out_rate, &Meta::default())?;
+                write_file(&path, &bytes)?;
                 written.push(path);
             }
         }
@@ -349,7 +359,8 @@ fn write_tracks(job: &Job, rate: u32, mut tracks: Vec<Vec<f32>>, song: u64) -> R
         };
         for f in o.ticked() {
             let path = job.folder.join(format!("{stem}.{}", EXTENSIONS[f]));
-            encode(o, f, &path, &audio, out_rate, &Meta::default())?;
+            let bytes = encode(o, f, &path, &audio, out_rate, &Meta::default())?;
+            write_file(&path, &bytes)?;
             written.push(path);
         }
     }
@@ -486,8 +497,34 @@ struct Meta {
     tempo: (f64, f64),
 }
 
-/// Writes `audio` (interleaved, in the options' channel count) at `rate` as format `f` to `path`.
-fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &Meta) -> Result<(), String> {
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// Claim the filename at write time so concurrent renders into the same folder get distinct files.
+fn write_numbered(folder: &Path, stem: &str, extension: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::{ErrorKind, Write};
+
+    let mut number = 1u64;
+    loop {
+        let path = folder.join(format!("{stem} {number}.{extension}"));
+        match std::fs::File::create_new(&path) {
+            Ok(mut file) => {
+                if let Err(e) = file.write_all(bytes) {
+                    drop(file);
+                    let _ = std::fs::remove_file(&path);
+                    return Err(format!("{}: {e}", path.display()));
+                }
+                return Ok(path);
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => number += 1,
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        }
+    }
+}
+
+/// Encodes `audio` (interleaved, in the options' channel count) at `rate` as format `f` for `path`.
+fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &Meta) -> Result<Vec<u8>, String> {
     let ch = o.channel_count();
     let err = |e: String| format!("{}: {e}", path.display());
     let bytes = match f {
@@ -519,7 +556,7 @@ fn encode(o: &Options, f: usize, path: &Path, audio: &[f32], rate: u32, meta: &M
         }
         _ => ogg_bytes(audio, ch, rate, o.ogg_kbps).map_err(err)?,
     };
-    std::fs::write(path, bytes).map_err(|e| err(e.to_string()))
+    Ok(bytes)
 }
 
 /// A WAV file: PCM at 16 or 24 bits (dithered when `dither`), IEEE float at 32; with `cue `, `LIST`/`adtl`, `smpl` and
@@ -780,6 +817,26 @@ mod tests {
         assert_eq!(shape(&o(1), a.clone(), 2, 48000, 48000), vec![0.5, 0.5]);
         assert_eq!(shape(&o(2), a.clone(), 2, 48000, 48000), vec![1.0, 0.5]);
         assert_eq!(shape(&o(3), a, 2, 48000, 48000), vec![0.0, 0.5]);
+    }
+
+    #[test]
+    fn concurrent_numbered_writes_keep_both_files() {
+        let dir = std::env::temp_dir().join(format!("lemon-numbered-export-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let start = std::sync::Barrier::new(2);
+        let save = |bytes: &[u8]| {
+            start.wait();
+            write_numbered(&dir, "Consolidated", "wav", bytes).unwrap()
+        };
+        let (first, second) = std::thread::scope(|threads| {
+            let first = threads.spawn(|| save(b"first"));
+            let second = save(b"second");
+            (first.join().unwrap(), second)
+        });
+        assert_ne!(first, second);
+        assert_eq!(std::fs::read(first).unwrap(), b"first");
+        assert_eq!(std::fs::read(second).unwrap(), b"second");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

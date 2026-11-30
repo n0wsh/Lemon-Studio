@@ -1,6 +1,7 @@
 // Copyright (C) 2026 ItsAlphaNeon
 // Copyright (C) 2026 thacer13
 // Copyright (C) 2026 Samrat Dutta
+// Copyright (C) 2026 n0wsh
 // SPDX-License-Identifier: GPL-3.0-or-later
 // This file is part of Lemon Studio: https://github.com/ItsAlphaNeon/Lemon-Studio
 
@@ -1932,8 +1933,12 @@ impl App {
     /// `start_export` for the project `p` (a playlist render's own clips) rather than the one being edited.
     pub(crate) fn start_export_of(&mut self, job: crate::export::Job, p: os_model::Project, song: bool) {
         let rate = Transport::device_rate().unwrap_or(44100);
-        let first = job.options.ticked().next().unwrap_or(0);
-        let name = job.file(first).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned());
+        let name = if job.numbered_mix {
+            "arranger selection".to_string()
+        } else {
+            let first = job.options.ticked().next().unwrap_or(0);
+            job.file(first).file_name().map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+        };
         let mode = if song { PlayMode::Song } else { PlayMode::Pattern(self.state.pattern()) };
         self.export_reveal = job.options.reveal;
         self.state.session.plugins.set_offline(job.options.hq);
@@ -19971,6 +19976,15 @@ mod tests {
         assert!(loud(&t1), "the plugin channel's track is not silent");
         let _ = std::fs::remove_dir_all(&dir);
         // Consolidate: the clip is muted, a new audio clip carries the sound.
+        let project_dir = std::env::temp_dir().join(format!("os-consolidate-{}", std::process::id()));
+        let rendered = project_dir.join("Rendered");
+        std::fs::create_dir_all(&rendered).unwrap();
+        app.state.session.path = Some(project_dir.join("Song.lemon"));
+        // An earlier render was deleted, leaving a gap in the filenames.
+        let first = rendered.join("Consolidated 1.wav");
+        let third = rendered.join("Consolidated 3.wav");
+        std::fs::write(&first, b"first render").unwrap();
+        std::fs::write(&third, b"third render").unwrap();
         app.state.playlist.sel = vec![0];
         pl::run(&mut app, pl::Cmd::Consolidate).unwrap();
         let m = finish_playlist_render(&mut app);
@@ -19980,9 +19994,12 @@ mod tests {
         assert!(clips[0].muted && !clips[1].muted, "source muted, render audible");
         assert_eq!(clips[1].length, 4 * ppq);
         let path = m.trim_start_matches("Consolidated to ").to_string();
+        assert_eq!(std::path::Path::new(&path), rendered.join("Consolidated 2.wav"));
+        assert_eq!(std::fs::read(first).unwrap(), b"first render");
+        assert_eq!(std::fs::read(third).unwrap(), b"third render");
         let r = os_engine::sample::load(std::path::Path::new(&path)).expect("render file");
         assert!(loud(&r), "the consolidated file is not silent");
-        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_dir_all(&project_dir);
     }
 
     /// Tools menu (spec: ui/playlist.md §10): quick quantize moves clip starts onto the snap grid (one undo step);
